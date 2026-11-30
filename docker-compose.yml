@@ -1,0 +1,19 @@
+services:
+  release-verify:
+    build: .
+    image: release-verify:latest
+    container_name: release-verify
+    ports:
+      - "8000:8000"
+    environment:
+      # 核验开始前固定等待 2 秒，方便在 /docs 演示“核验期间换稿”。
+      # 生产部署可改为 0。
+      VERIFY_DELAY_SECONDS: "2"
+      MAX_SOURCE_BYTES: "1048576"
+      COMPILE_TIMEOUT: "120"
+    volumes:
+      - release_verify_data:/data
+    restart: unless-stopped
+
+volumes:
+  release_verify_data:

@@ -1,0 +1,5 @@
+# Pinned to the versions used in local self-testing.
+fastapi==0.165.0
+uvicorn[standard]==0.55.0
+python-multipart==0.0.34
+pydantic==2.14.4
