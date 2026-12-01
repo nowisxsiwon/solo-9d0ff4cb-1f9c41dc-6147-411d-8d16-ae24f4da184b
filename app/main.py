@@ -9,6 +9,9 @@
 4. 编译失败 -> 说明是哪一次编译（attempt 1/2）出错，并附 GCC 诊断信息。
 5. 同一发布号可随时替换源码：换稿立即关闭旧下载（删除旧产物），
    旧核验即使晚结束，也只能看到自己所属的代次（generation），不能改写当前状态。
+6. 新源码先原子写盘、后提交代次；写盘失败返回错误且不改动原有状态，
+   首次上传失败的发布号在系统中不存在。写盘、核验、产物复制都在状态锁之外，
+   写盘在途时查询/下载/在途核验均不受影响。
 
 状态保存在进程内存中，文件落盘到 DATA_DIR（容器内为 /data，命名卷挂载）。
 """
@@ -16,6 +19,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import os
 import re
@@ -24,10 +28,10 @@ import subprocess
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, AsyncIterator, Optional
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.responses import StreamingResponse
 
 # --------------------------------------------------------------------------- #
 # 配置
@@ -46,11 +50,20 @@ RELEASE_STATUS = ("uploaded", "verifying", "passed", "failed", "mismatch")
 
 RELEASES: dict[str, "ReleaseRecord"] = {}
 # 保护 RELEASES 字典与各发布号内部状态的全局异步锁。
-# 协程内关键区均不做阻塞操作（磁盘读写通过线程池），单把锁足够。
+# 协程内的关键区只做内存操作，绝不等待磁盘：写盘等阻塞操作要么通过
+# asyncio.to_thread 在锁外完成，要么在锁内只做极短的元数据操作。
+# 由此保证"新源码写盘期间"（可能很久，如磁盘满/卡顿）查询与下载不会被卡住。
 STATE_LOCK = asyncio.Lock()
 # 后台任务的强引用集合：asyncio 仅弱持有 task，换稿后 running_task 被替换时，
 # 旧任务若失去唯一引用会在运行途中被 GC 回收。任务结束后自行出集。
 BACKGROUND_TASKS: set[asyncio.Task[None]] = set()
+# 每个发布号一把上传锁：同一发布号的换稿请求串行处理，不同发布号互不阻塞。
+# 持锁期间只做本代次的原子写盘，绝不占用 STATE_LOCK，因此同一发布号的大源码
+# 写盘在途时，查询/下载接口（只取 STATE_LOCK）仍可立即可用。
+UPLOAD_LOCKS: dict[str, asyncio.Lock] = {}
+# 正在核验中的 (release_id, generation)。清理磁盘时跳过这些代次，
+# 避免删除仍被 GCC/复制流程读取的快照。
+ACTIVE_VERIFICATIONS: set[tuple[str, int]] = set()
 
 
 # --------------------------------------------------------------------------- #
@@ -63,7 +76,7 @@ class ReleaseRecord:
 
     def __init__(self, release_id: str) -> None:
         self.release_id = release_id
-        self.generation = 0
+        self.generation = 0  # 已受理的最新一代；download_open 绑定该代次
         self.filename: Optional[str] = None
         self.source_sha256: Optional[str] = None
         self.source_size: int = 0
@@ -99,6 +112,28 @@ def _release_dir(release_id: str) -> Path:
     return DATA_DIR / "releases" / release_id
 
 
+def _staging_dir(release_id: str, token: int) -> Path:
+    return _release_dir(release_id) / f"upload-{token}"
+
+
+def _publish_snapshot_blocking(release_id: str, staging: Path, gen: int) -> Path:
+    """把已写好的暂存快照目录重命名为正式代次目录（原子、极快）。
+
+    只有调用方在锁内确认本代次将被受理后才执行；失败会清理暂存目录。
+    该代次尚未提交，不可能有核验在读；若磁盘上仍有同名遗留目录
+    （例如上次进程退出后残留），先清掉再 rename。
+    """
+    dest = _snapshot_dir(release_id, gen)
+    try:
+        if dest.exists():
+            shutil.rmtree(dest, ignore_errors=True)
+        os.replace(staging, dest)
+    except OSError:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    return dest
+
+
 def _snapshot_dir(release_id: str, generation: int) -> Path:
     return _release_dir(release_id) / f"gen{generation}"
 
@@ -124,6 +159,49 @@ def _sha256_file(path: Path) -> str:
         for chunk in iter(lambda: fh.read(65536), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _write_snapshot_atomic(staging_dir: Path, data: bytes) -> None:
+    """把源码原子地落到暂存目录，失败则整体回滚。
+
+    步骤：写临时文件并 fsync -> 重命名为 source.c -> fsync 目录。
+    任一步失败都会清理本代暂存目录并抛出 OSError；调用方据此拒绝本次上传，
+    且不提交任何内存状态。只有本函数成功返回后，该代次才被视为"已受理"。
+    """
+    source = staging_dir / "source.c"
+    tmp = staging_dir / ".source.c.tmp"
+    try:
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, source)
+        dir_fd = os.open(staging_dir, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
+
+
+def _remove_paths_blocking(paths: list[Path]) -> None:
+    """在线程池、锁外删除过期代次的目录/产物。
+
+    调用方在锁内确定待删列表（例如 gen<=N 且 N 至少落后当前受理代次两代），
+    因此待删代次一定没有正在运行的核验在读取它们。
+    """
+    for path in paths:
+        try:
+            if path.is_dir():
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 # --------------------------------------------------------------------------- #
@@ -323,7 +401,13 @@ async def health() -> dict[str, Any]:
 
 @app.post("/releases/{release_id}/source", tags=["releases"],
           status_code=201,
-          summary="上传或替换某发布号的 C 源码，并自动发起一次核验")
+          summary="上传或替换某发布号的 C 源码，并自动发起一次核验",
+          responses={
+              201: {"description": "源码已写入并受理，代次 +1，旧下载关闭，核验开始"},
+              400: {"description": "发布号非法、源码为空或含 NUL 字节"},
+              413: {"description": "源码超过 MAX_SOURCE_BYTES"},
+              500: {"description": "源码写盘失败；本次未受理，发布号原有状态不变（首次上传则查不到）"},
+          })
 async def upload_source(
     release_id: str,
     source: UploadFile = File(..., description="单文件 C 源码（multipart 上传）"),
@@ -342,61 +426,127 @@ async def upload_source(
     if b"\x00" in data:
         raise HTTPException(status_code=400, detail="源码中不允许包含 NUL 字节")
 
-    async with STATE_LOCK:
-        rec = RELEASES.get(release_id)
-        if rec is None:
-            rec = ReleaseRecord(release_id)
-            RELEASES[release_id] = rec
+    # 同一发布号的换稿请求串行：并发上传不会互相覆盖，每个成功受理的请求
+    # 增加一代。不同发布号使用不同锁，互不阻塞。
+    upload_lock = UPLOAD_LOCKS.setdefault(release_id, asyncio.Lock())
+    upload_token = time.time_ns()
 
-        # 换稿：代次 +1，立即关闭旧下载并删除旧产物。
-        rec.generation += 1
-        gen = rec.generation
-        if rec.artifact_path is not None:
+    async with upload_lock:
+        # ---- 1) 只读内存快照（不碰磁盘），用于失败时报告未变的状态 ----
+        async with STATE_LOCK:
+            existing = RELEASES.get(release_id)
+        first_upload = existing is None
+        before_gen = existing.generation if existing is not None else 0
+        before_status = existing.status if existing is not None else "uploaded"
+        before_open = existing.artifact_path is not None if existing is not None else False
+
+        # ---- 2) 锁外原子写盘到暂存目录（可能很慢，期间查询/下载不受影响） ----
+        staging = _staging_dir(release_id, upload_token)
+        try:
+            await asyncio.to_thread(_write_snapshot_atomic, staging, data)
+        except OSError as exc:
+            err = _describe_write_error(exc)
+            if first_upload:
+                raise HTTPException(
+                    status_code=500,
+                    detail=(
+                        f"源码写盘失败（{err}）；该发布号此前不存在，本次未受理，"
+                        "查询该发布号将返回 404。"
+                    ),
+                )
+            raise HTTPException(
+                status_code=500,
+                detail=(
+                    f"新源码写盘失败（{err}）；本次未受理，"
+                    f"发布号 {release_id} 仍保持第 {before_gen} 代"
+                    f"（状态={before_status}，download_open={before_open}）。"
+                ),
+            )
+
+        # ---- 3) 锁内提交：代次 +1，关闭旧下载，发起核验 ----
+        async with STATE_LOCK:
+            current = RELEASES.get(release_id)
+            if current is None:
+                current = ReleaseRecord(release_id)
+                RELEASES[release_id] = current
+            gen = current.generation + 1
+            # 把暂存快照转正到确切的代次目录；rename 是原子的，失败则不提交。
             try:
-                rec.artifact_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            rec.artifact_path = None
+                _publish_snapshot_blocking(release_id, staging, gen)
+            except OSError as exc:
+                # 若是本请求刚创建的发布号，撤销它，保持"首次失败即查不到"。
+                if current.generation == 0 and not current.latest_result:
+                    RELEASES.pop(release_id, None)
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"源码快照落盘失败（{exc}）；本次未受理，发布号状态未变更。",
+                )
 
-        snap = _snapshot_dir(release_id, gen)
-        snap.mkdir(parents=True, exist_ok=True)
-        snap_src = snap / "source.c"
-        # 在线程池落盘，避免阻塞事件循环。
-        await asyncio.to_thread(snap_src.write_bytes, data)
-
-        # 清理更早代次的遗留快照/产物。gen-1 的任务可能仍在运行，
-        # 不能碰它的快照（其结束时会自行清理）；只处理 gen-2 及更早。
-        rdir = _release_dir(release_id)
-        for old in rdir.glob("gen*"):
-            m = re.fullmatch(r"gen(\d+)", old.name)
-            if m and int(m.group(1)) <= gen - 2:
-                await asyncio.to_thread(shutil.rmtree, old, True)
-        for old_art in rdir.glob("artifact-gen*.bin"):
-            m = re.fullmatch(r"artifact-gen(\d+)\.bin", old_art.name)
-            if m and int(m.group(1)) < gen:
+            current.generation = gen
+            # 换稿：立即关闭旧下载。unlink 是元数据操作，不会长时间阻塞；
+            # 若此刻仍有下载在用旧产物，已打开的 fd 会继续读完。
+            if current.artifact_path is not None:
                 try:
-                    old_art.unlink(missing_ok=True)
+                    current.artifact_path.unlink(missing_ok=True)
                 except OSError:
                     pass
+                current.artifact_path = None
 
-        rec.filename = source.filename or "source.c"
-        rec.source_size = len(data)
-        rec.source_sha256 = hashlib.sha256(data).hexdigest()
-        rec.uploaded_at = time.time()
-        rec.status = "verifying"
-        rec.latest_result = None
+            current.filename = source.filename or "source.c"
+            current.source_size = len(data)
+            current.source_sha256 = hashlib.sha256(data).hexdigest()
+            current.uploaded_at = time.time()
+            current.status = "verifying"
+            current.latest_result = None
 
-        task = asyncio.create_task(_verify_task(release_id, gen))
-        BACKGROUND_TASKS.add(task)
-        task.add_done_callback(BACKGROUND_TASKS.discard)
-        rec.running_task = task
-        rec_addrs = rec.public_state()
+            task = asyncio.create_task(_verify_task(release_id, gen))
+            BACKGROUND_TASKS.add(task)
+            task.add_done_callback(BACKGROUND_TASKS.discard)
+            current.running_task = task
+            # 核验在途集合：清理逻辑据此跳过仍被读取的快照代次。
+            ACTIVE_VERIFICATIONS.add((release_id, gen))
+            state = current.public_state()
+            # 只清理与本次代次至少隔两代的遗留：gen-1 可能仍在核验中，不能碰。
+            garbage = _collect_garbage(release_id, gen - 1)
 
-    rec_addrs["message"] = (
+        # ---- 4) 锁外清理过期代次的磁盘文件（待删代次必然已无核验在读） ----
+        if garbage:
+            await asyncio.to_thread(_remove_paths_blocking, garbage)
+
+    state["message"] = (
         f"已接收第 {gen} 代源码并发起核验；"
         f"旧下载（如有）已关闭。轮询 GET /releases/{release_id} 查看结果。"
     )
-    return rec_addrs
+    return state
+
+
+def _collect_garbage(release_id: str, max_generation: int) -> list[Path]:
+    """列出 <= max_generation 的快照目录与旧产物，供锁外删除。
+
+    跳过 ACTIVE_VERIFICATIONS 中的代次（调用方通常在锁内调用，集合一致）。
+    """
+    if max_generation <= 0:
+        return []
+    paths: list[Path] = []
+    for old in _release_dir(release_id).glob("gen*"):
+        m = re.fullmatch(r"gen(\d+)", old.name)
+        if (m and int(m.group(1)) <= max_generation
+                and (release_id, int(m.group(1))) not in ACTIVE_VERIFICATIONS):
+            paths.append(old)
+    for old_art in _release_dir(release_id).glob("artifact-gen*.bin*"):
+        m = re.fullmatch(r"artifact-gen(\d+)\.bin(\.tmp)?", old_art.name)
+        if m and int(m.group(1)) <= max_generation:
+            paths.append(old_art)
+    for staging in _release_dir(release_id).glob("upload-*"):
+        if not staging.name.endswith(".tmp"):
+            paths.append(staging)  # 残留的失败暂存目录
+    return paths
+
+
+def _describe_write_error(exc: OSError) -> str:
+    name = {errno.ENOSPC: "磁盘空间不足", errno.EACCES: "权限不足",
+            errno.EROFS: "只读文件系统"}.get(exc.errno, type(exc).__name__)
+    return f"{name}: {exc.strerror or exc}"
 
 
 async def _verify_task(release_id: str, generation: int) -> None:
@@ -416,35 +566,84 @@ async def _verify_task(release_id: str, generation: int) -> None:
         }
 
     async with STATE_LOCK:
+        # 本代核验已结束：从在途集合移除，之后清理逻辑可以安全删除其快照。
+        ACTIVE_VERIFICATIONS.discard((release_id, generation))
         rec = RELEASES.get(release_id)
         if rec is None or rec.generation != generation:
             # 换稿后旧核验晚结束：结果仅丢弃，绝不能改写当前状态/重开下载。
-            # 此时旧任务已不再使用自己的快照目录，整体清理该过期代次的
-            # 快照、构建目录与可能残留的产物，避免磁盘无限增长。
-            try:
-                shutil.rmtree(_snapshot_dir(release_id, generation), ignore_errors=True)
-            except OSError:
-                pass
-            try:
-                _artifact_path(release_id, generation).unlink(missing_ok=True)
-            except OSError:
-                pass
+            # 清理放在锁外进行（见下方），避免 rmtree 卡住查询/下载。
+            stale_cleanup = True
+            stale_paths = [
+                _snapshot_dir(release_id, generation),
+                _artifact_path(release_id, generation),
+            ]
+            copy_artifact = False
+        else:
+            stale_cleanup = False
+            stale_paths = []
+            # 守卫：本代次的快照必须在核验开始时已被完整写入（原子 rename 保证）。
+            # 正常路径下上传先落盘、后提交代次，所以这里一定存在；若不存在说明
+            # 磁盘状态异常，不得把"没读过源码"误当作通过。
+            if result["status"] == "passed" and not (
+                _snapshot_dir(release_id, generation) / "build1" / "program"
+            ).exists():
+                result = {
+                    "status": "failed",
+                    "generation": generation,
+                    "finished_at": time.time(),
+                    "message": "核验产物缺失，未开放下载",
+                    "attempts": [],
+                }
+            # 结果必定标注其所属代次与源码指纹，便于确认核验读的是该代完整源码。
+            result["generation"] = generation
+            result["source_sha256"] = rec.source_sha256
+            rec.latest_result = result
+            copy_artifact = result["status"] == "passed"
+            if not copy_artifact:
+                # failed / mismatch：直接收敛，下载保持关闭。
+                rec.artifact_path = None
+                rec.status = result["status"]
+
+    if stale_cleanup:
+        await asyncio.to_thread(_remove_paths_blocking, stale_paths)
+        return
+
+    if copy_artifact:
+        # 锁外复制到临时文件再原子 rename：下载方看不到半截产物，
+        # 复制较大产物时也不会卡住查询/下载。复制完成才开放下载。
+        src_bin = _snapshot_dir(release_id, generation) / "build1" / "program"
+        dest = _artifact_path(release_id, generation)
+        tmp = dest.with_name(dest.name + ".tmp")
+        try:
+            await asyncio.to_thread(shutil.copyfile, src_bin, tmp)
+            await asyncio.to_thread(os.chmod, tmp, 0o755)
+            await asyncio.to_thread(os.replace, tmp, dest)
+        except OSError as exc:
+            await asyncio.to_thread(tmp.unlink, True)
+            async with STATE_LOCK:
+                rec = RELEASES.get(release_id)
+                if rec is not None and rec.generation == generation:
+                    rec.artifact_path = None
+                    rec.status = "failed"
+                    rec.latest_result = {
+                        **(rec.latest_result or result),
+                        "status": "failed",
+                        "message": f"产物落盘失败，未开放下载：{exc}",
+                    }
             return
 
-        rec.latest_result = result
-        if result["status"] == "passed":
-            # 以第一次编译的产物作为下载文件（两者已逐字节一致）。
-            src_bin = (
-                _snapshot_dir(release_id, generation) / "build1" / "program"
-            )
-            dest = _artifact_path(release_id, generation)
-            await asyncio.to_thread(shutil.copyfile, src_bin, dest)
-            os.chmod(dest, 0o755)
-            rec.artifact_path = dest
-            rec.status = "passed"
-        else:
-            rec.artifact_path = None
-            rec.status = result["status"]  # failed / mismatch
+        async with STATE_LOCK:
+            rec = RELEASES.get(release_id)
+            stale_artifact = None
+            if rec is not None and rec.generation == generation:
+                rec.artifact_path = dest
+                rec.status = "passed"
+            else:
+                # 复制期间已换稿：本代产物不得对外可见，立即清理。
+                stale_artifact = dest
+
+        if stale_artifact is not None:
+            await asyncio.to_thread(_remove_paths_blocking, [stale_artifact])
 
 
 @app.get("/releases", tags=["releases"], summary="列出全部发布号及其状态")
@@ -470,13 +669,16 @@ async def get_release(release_id: str) -> dict[str, Any]:
 
 @app.get("/releases/{release_id}/download", tags=["releases"],
          summary="下载核验通过的可执行文件；未通过或已换稿则拒绝")
-async def download_artifact(release_id: str) -> FileResponse:
+async def download_artifact(release_id: str) -> StreamingResponse:
     _validate_release_id(release_id)
+    # 只在锁内做内存判断并拿到文件路径/代次，随后在锁外打开与流式读取。
+    # 不要在锁内把整个产物读进内存或等待磁盘：换稿上传的大文件写盘期间，
+    # 已通过核验的当前代次仍应可下载。
     async with STATE_LOCK:
         rec = RELEASES.get(release_id)
         if rec is None:
             raise HTTPException(status_code=404, detail="发布号不存在")
-        if rec.artifact_path is None or not rec.artifact_path.exists():
+        if rec.artifact_path is None:
             raise HTTPException(
                 status_code=409,
                 detail=(
@@ -485,8 +687,41 @@ async def download_artifact(release_id: str) -> FileResponse:
                 ),
             )
         path = rec.artifact_path
-        return FileResponse(
-            path,
-            media_type="application/octet-stream",
-            filename=f"{release_id}-gen{rec.generation}.bin",
+        gen = rec.generation
+
+    try:
+        # 锁外打开，并取一次文件大小；open 之后即使换稿删除了该路径，
+        # 已打开的 fd 仍能读完旧产物（Unix 语义）。
+        fh = await asyncio.to_thread(open, path, "rb")
+        try:
+            size = (await asyncio.to_thread(os.fstat, fh.fileno())).st_size
+        except OSError:
+            await asyncio.to_thread(fh.close)
+            raise
+    except OSError:
+        # 理论上不应发生（换稿时 artifact_path 已置空）；给出明确的 409。
+        raise HTTPException(
+            status_code=409,
+            detail=f"当前下载未开放（产物已不可读，代次={gen}）。",
         )
+
+    async def _stream() -> AsyncIterator[bytes]:
+        try:
+            while True:
+                chunk = await asyncio.to_thread(fh.read, 65536)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            await asyncio.to_thread(fh.close)
+
+    return StreamingResponse(
+        _stream(),
+        media_type="application/octet-stream",
+        headers={
+            "Content-Disposition": (
+                f'attachment; filename="{release_id}-gen{gen}.bin"'
+            ),
+            "Content-Length": str(size),
+        },
+    )
